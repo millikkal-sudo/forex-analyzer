@@ -54,6 +54,20 @@ Pick Twelve Data or TraderMade in the provider dropdown and paste a key into the
 Nothing is stored; the key lives in page memory until you reload. Fine for a private
 deployment, wrong for a public one — anyone can read it out of the network tab.
 
+## How the three pages fit together
+
+The sticky verdict bar carries an **Evidence** field that is visible from every page. Until
+the Strategy check has run it reads "not checked yet" and links there. Once it has, it says
+one of three things: nothing proven on this data, the proven strategies disagree, or a named
+strategy says BUY or SELL.
+
+That field exists because the rest of the app is persuasive. It will tell you POTENTIAL BUY
+on six confluences out of eight, in green, with a trigger and an invalidation — and none of
+that is evidence that a rule reading those confluences has ever made money on data it was
+not fitted to. Showing both at once is the point. A verdict beside "nothing proven on this
+data" is not a contradiction to resolve; it is the honest state of most setups, and it is
+your judgement carrying the trade rather than a tested edge.
+
 ## Live chart
 
 The **Live chart** page embeds TradingView's chart for the instrument and timeframe already

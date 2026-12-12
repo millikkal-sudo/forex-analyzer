@@ -2274,6 +2274,8 @@ export default function ForexAnalyzer() {
   const [tab, setTab] = useState("desk");
   const [pair, setPair] = useState("EUR/USD");
   const [customPair, setCustomPair] = useState("");
+  const [gate, setGate] = useState(null);
+  const [gateBusy, setGateBusy] = useState(false);
   const [tradeTf, setTradeTf] = useState("1H");
   const [htfTf, setHtfTf] = useState("4H");
 
@@ -2335,6 +2337,34 @@ export default function ForexAnalyzer() {
   const status = led && scen ? currentStatus(led, scen) : null;
   const quality = useMemo(() => (a ? assessQuality(a, ladder, source) : null), [a, ladder, source]);
   const verdict = useMemo(() => (a && led && scen ? buildVerdict(a, led, scen, digits) : null), [a, led, scen, digits]);
+
+  /* The gate is run once for the loaded series and read everywhere, so the
+     verdict bar can say whether anything has actually proved itself rather
+     than leaving that question on a page most people never open. */
+  useEffect(() => { setGate(null); }, [a, pair, tradeTf]);
+
+  const runGate = useCallback((spreadPips) => {
+    if (!a) return;
+    setGateBusy(true);
+    setTimeout(() => {
+      const inst = INSTRUMENTS[pair] || INSTRUMENTS["Custom pair"];
+      const costs = { pip: inst.pip, spreadPips, slipPips: spreadPips * 0.4 };
+      try { setGate(STRATEGIES.map((st) => screenStrategy(st, a.candles, costs))); }
+      catch (e) { setGate([{ key: "err", name: "Strategy check", blurb: "", ok: false, rows: [], reasons: [String(e.message || e)], signal: null }]); }
+      setGateBusy(false);
+    }, 30);
+  }, [a, pair]);
+
+  const gateVerdict = useMemo(() => {
+    if (!gate) return null;
+    const proven = gate.filter((g) => g.ok);
+    if (!proven.length) return { tone: "warn", text: "nothing proven on this data", detail: `0 of ${gate.length} strategies cleared the gate` };
+    const dirs = [...new Set(proven.map((g) => g.signal))];
+    const names = proven.map((g) => g.name).join(", ");
+    if (dirs.length > 1) return { tone: "warn", text: "proven strategies disagree", detail: names };
+    const dir = dirs[0];
+    return { tone: dir === "buy" ? "bull" : dir === "sell" ? "bear" : "flat", text: `${names} says ${dir.toUpperCase()}`, detail: `${proven.length} of ${gate.length} cleared the gate` };
+  }, [gate]);
 
   const scenarioLines = useMemo(() => {
     if (!a || !scen) return [];
@@ -2583,6 +2613,12 @@ export default function ForexAnalyzer() {
                 <span className="sigfld"><span>Confluence</span><b style={{ color: toneColor(verdict.tone) }}>{verdict.score} vs {verdict.against} of {led.reachable}</b></span>
                 <span className="sigfld"><span>Trigger</span><b>{verdict.trigger}</b></span>
                 {verdict.invalidation && <span className="sigfld"><span>Invalidation</span><b style={{ color: T.warn }}>{verdict.invalidation}</b></span>}
+                <span className="sigfld">
+                  <span>Evidence</span>
+                  {gateVerdict
+                    ? <b style={{ color: toneColor(gateVerdict.tone) }}>{gateVerdict.text}</b>
+                    : <button className="why" style={{ padding: 0 }} onClick={() => setTab("check")}>{gateBusy ? "testing…" : "not checked yet"}</button>}
+                </span>
                 <button className="why" style={{ marginLeft: "auto" }} onClick={() => { setTab("desk"); setOpenWhy(openWhy === "verdict" ? null : "verdict"); }}>WHY?</button>
               </div>
             </div>
@@ -2623,8 +2659,8 @@ export default function ForexAnalyzer() {
             {a && tab === "chart" && <ChartTab {...{ a, digits, layers, setLayers, scenarioLines, ladder, htfTf, tradeTf: tfMismatch ? nativeTf : tradeTf, openWhy, setOpenWhy }} />}
             {a && tab === "detail" && <DetailTab {...{ a, led, scen, bias, status, ladder, htf, digits, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, htfTf, openWhy, setOpenWhy, teach, setTeach, source, quality }} />}
             {a && tab === "risk" && <RiskTab {...{ a, scen, digits, pair, pairLabel, events, setEvents, eventDraft, setEventDraft, cal, loadCalendar }} />}
-            {a && tab === "live" && <LiveTab {...{ a, pair, customPair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, bias, status, verdict, scen, digits, source, setTab }} />}
-            {a && tab === "check" && <CheckTab {...{ a, pair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, source, openWhy, setOpenWhy }} />}
+            {a && tab === "live" && <LiveTab {...{ a, pair, customPair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, bias, status, verdict, scen, digits, source, setTab, gateVerdict }} />}
+            {a && tab === "check" && <CheckTab {...{ a, pair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, source, openWhy, setOpenWhy, results: gate, busy: gateBusy, runGate }} />}
             {tab === "journal" && <JournalTab {...{ pairLabel, tradeTf, digits }} />}
           </div>
 
@@ -2721,7 +2757,7 @@ function TradingViewChart({ symbol, interval, height = 520 }) {
   );
 }
 
-function LiveTab({ a, pair, customPair, pairLabel, tradeTf, bias, status, verdict, scen, digits, source, setTab }) {
+function LiveTab({ a, pair, customPair, pairLabel, tradeTf, bias, status, verdict, scen, digits, source, setTab, gateVerdict }) {
   const symbol = tvSymbolFor(pair, customPair);
   const interval = TV_INTERVAL[tradeTf] || "60";
   const tone = verdict ? verdict.tone : bias ? bias.tone : "flat";
@@ -2763,12 +2799,25 @@ function LiveTab({ a, pair, customPair, pairLabel, tradeTf, bias, status, verdic
         </Card>
 
         <Card title="Has anything proved itself?">
-          <p className="note">
-            A live chart shows what price did. It cannot tell you whether a rule that fires on it
-            has ever worked on data it was not fitted to. That question has its own page, and it
-            withholds a direction until the evidence clears every gate.
-          </p>
-          <button className="btn primary" style={{ marginTop: 10 }} onClick={() => setTab("check")}>RUN THE STRATEGY CHECK →</button>
+          {gateVerdict ? (
+            <>
+              <Stat label="Out-of-sample evidence" value={gateVerdict.text} tone={gateVerdict.tone} sub={gateVerdict.detail} />
+              <p className="note mt">
+                {gateVerdict.tone === "warn"
+                  ? "A reading can still be worth acting on without a proven rule behind it — but it is your judgement carrying it, not evidence."
+                  : "This is the only direction on the page that survived data it was not fitted to."}
+              </p>
+            </>
+          ) : (
+            <p className="note">
+              A live chart shows what price did. It cannot tell you whether a rule that fires on it
+              has ever worked on data it was not fitted to. That question has its own page, and it
+              withholds a direction until the evidence clears every gate.
+            </p>
+          )}
+          <button className="btn primary" style={{ marginTop: 10 }} onClick={() => setTab("check")}>
+            {gateVerdict ? "SEE THE EVIDENCE →" : "RUN THE STRATEGY CHECK →"}
+          </button>
         </Card>
       </div>
     </div>
@@ -2859,26 +2908,10 @@ function StrategyCard({ r, digits, openWhy, setOpenWhy }) {
   );
 }
 
-function CheckTab({ a, pair, pairLabel, tradeTf, source, openWhy, setOpenWhy }) {
-  const [results, setResults] = useState(null);
-  const [busy, setBusy] = useState(false);
+function CheckTab({ a, pair, pairLabel, tradeTf, source, openWhy, setOpenWhy, results, busy, runGate }) {
   const [spread, setSpread] = useState(() => (pair === "XAU/USD" ? 30 : 1.2));
   const inst = INSTRUMENTS[pair] || INSTRUMENTS["Custom pair"];
-
-  useEffect(() => { setResults(null); }, [a, pair, tradeTf]);
-
-  const run = () => {
-    setBusy(true);
-    // Hand the browser a frame to paint the busy state before the walk-forward
-    // takes the thread for a second or two.
-    setTimeout(() => {
-      const costs = { pip: inst.pip, spreadPips: nz(Number(spread), 1), slipPips: nz(Number(spread), 1) * 0.4 };
-      try { setResults(STRATEGIES.map((s) => screenStrategy(s, a.candles, costs))); }
-      catch (e) { setResults([{ key: "err", name: "Strategy check", blurb: "", ok: false, rows: [], reasons: [String(e.message || e)], signal: null }]); }
-      setBusy(false);
-    }, 30);
-  };
-
+  const run = () => runGate(nz(Number(spread), 1));
   const passed = results ? results.filter((r) => r.ok) : [];
 
   return (
