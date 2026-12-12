@@ -54,6 +54,18 @@ Pick Twelve Data or TraderMade in the provider dropdown and paste a key into the
 Nothing is stored; the key lives in page memory until you reload. Fine for a private
 deployment, wrong for a public one — anyone can read it out of the network tab.
 
+## Live chart
+
+The **Live chart** page embeds TradingView's chart for the instrument and timeframe already
+selected in the left rail, with this app's own bias, status and verdict beside it. The two
+halves come from different feeds on purpose: TradingView streams the price, every reading is
+computed here from the candles this app loaded. They agree on instrument and timeframe, so
+treat small price differences as normal and never read a level off the chart to the last pip.
+
+TradingView's script is third-party. If it is blocked by a network or an ad-blocker the panel
+says so and collapses rather than leaving an empty frame — the readings are unaffected, and
+the Chart page draws the same candles with no third party involved.
+
 ## Strategy check
 
 The **Strategy check** page answers a different question from the rest of the app: not "what

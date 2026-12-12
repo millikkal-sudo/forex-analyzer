@@ -1777,6 +1777,7 @@ const ICON_PATHS = {
   journal: <><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></>,
   scalp: <path d="M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12z" />,
   gate: <><path d="M5 12h4l2-5 2 10 2-5h4" /><rect x="3" y="4" width="18" height="16" rx="2" /></>,
+  live: <><circle cx="12" cy="12" r="3" /><path d="M4.5 9a9 9 0 000 6M19.5 9a9 9 0 010 6M7.5 7a13 13 0 000 10M16.5 7a13 13 0 010 10" /></>,
 };
 /** A colour key that matches how the layer actually appears on the chart. */
 function Swatch({ sp }) {
@@ -2209,7 +2210,7 @@ function ChartPanel({ a, digits, layers, scenarioLines }) {
 
 /* ------------------------------------------------- navigation, by workflow -- */
 const NAV_GROUPS = [
-  { stage: "Decide", items: [["desk", "Trade desk", "scenarios"], ["scalp", "Scalping", "scalp"], ["chart", "Chart", "analyzer"]] },
+  { stage: "Decide", items: [["live", "Live chart", "live"], ["desk", "Trade desk", "scenarios"], ["scalp", "Scalping", "scalp"], ["chart", "Chart", "analyzer"]] },
   { stage: "Detail", items: [["check", "Strategy check", "gate"], ["detail", "Breakdown", "learn"], ["risk", "Risk calc", "risk"], ["journal", "Journal", "journal"]] },
 ];
 /* Bump this whenever behaviour changes. It is rendered in the rail footer so a
@@ -2622,6 +2623,7 @@ export default function ForexAnalyzer() {
             {a && tab === "chart" && <ChartTab {...{ a, digits, layers, setLayers, scenarioLines, ladder, htfTf, tradeTf: tfMismatch ? nativeTf : tradeTf, openWhy, setOpenWhy }} />}
             {a && tab === "detail" && <DetailTab {...{ a, led, scen, bias, status, ladder, htf, digits, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, htfTf, openWhy, setOpenWhy, teach, setTeach, source, quality }} />}
             {a && tab === "risk" && <RiskTab {...{ a, scen, digits, pair, pairLabel, events, setEvents, eventDraft, setEventDraft, cal, loadCalendar }} />}
+            {a && tab === "live" && <LiveTab {...{ a, pair, customPair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, bias, status, verdict, scen, digits, source, setTab }} />}
             {a && tab === "check" && <CheckTab {...{ a, pair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, source, openWhy, setOpenWhy }} />}
             {tab === "journal" && <JournalTab {...{ pairLabel, tradeTf, digits }} />}
           </div>
@@ -2631,6 +2633,144 @@ export default function ForexAnalyzer() {
           </footer>
         </div>
       </main>
+    </div>
+  );
+}
+
+/* ============================== LIVE CHART ================================
+   TradingView draws the price; this app draws the conclusions. Keeping both on
+   one page means the chart you look at and the readings you act on describe
+   the same instrument at the same timeframe, instead of living in two tabs
+   that quietly drift apart.
+
+   The widget is a third-party script. It is loaded once, per mount, and if it
+   cannot be reached the panel says so rather than leaving an empty box.      */
+
+const TV_SYMBOL = {
+  "EUR/USD": "FX:EURUSD", "GBP/USD": "FX:GBPUSD", "USD/JPY": "FX:USDJPY",
+  "USD/CHF": "FX:USDCHF", "AUD/USD": "FX:AUDUSD", "USD/CAD": "FX:USDCAD",
+  "NZD/USD": "FX:NZDUSD", "XAU/USD": "OANDA:XAUUSD", "BTC/USD": "BITSTAMP:BTCUSD",
+};
+const TV_INTERVAL = { "1m": "1", "5m": "5", "15m": "15", "30m": "30", "1H": "60", "4H": "240", Daily: "D", Weekly: "W" };
+
+function tvSymbolFor(pair, customPair) {
+  if (TV_SYMBOL[pair]) return TV_SYMBOL[pair];
+  const raw = String(customPair || "").replace(/[^A-Za-z]/g, "").toUpperCase();
+  return raw.length >= 6 ? `FX:${raw}` : "FX:EURUSD";
+}
+
+function TradingViewChart({ symbol, interval, height = 520 }) {
+  const holder = useRef(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const box = holder.current;
+    if (!box) return;
+    box.innerHTML = "";
+    setFailed(false);
+
+    const mount = document.createElement("div");
+    mount.id = `tv-${Math.random().toString(36).slice(2)}`;
+    mount.style.height = `${height}px`;
+    box.appendChild(mount);
+
+    let cancelled = false;
+    const draw = () => {
+      if (cancelled || !window.TradingView) return;
+      try {
+        new window.TradingView.widget({
+          container_id: mount.id, symbol, interval, autosize: true,
+          timezone: "Etc/UTC", theme: "dark", style: "1", locale: "en",
+          backgroundColor: T.panel, gridColor: T.line,
+          hide_side_toolbar: false, allow_symbol_change: true, withdateranges: true,
+          studies: ["STD;EMA", "STD;RSI"],
+        });
+      } catch { setFailed(true); }
+    };
+
+    const existing = document.getElementById("tv-script");
+    if (window.TradingView) { draw(); }
+    else if (existing) { existing.addEventListener("load", draw); existing.addEventListener("error", () => setFailed(true)); }
+    else {
+      const sc = document.createElement("script");
+      sc.id = "tv-script";
+      sc.src = "https://s3.tradingview.com/tv.js";
+      sc.async = true;
+      sc.onload = draw;
+      sc.onerror = () => setFailed(true);
+      document.head.appendChild(sc);
+    }
+    // A slow or blocked CDN should not leave a silent empty frame.
+    const timer = setTimeout(() => { if (!window.TradingView) setFailed(true); }, 9000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [symbol, interval, height]);
+
+  return (
+    <>
+      <div ref={holder} style={failed
+        ? { height: 0, overflow: "hidden" }
+        : { height, borderRadius: 8, overflow: "hidden", border: `1px solid ${T.line}` }} />
+      {failed && (
+        <Warn level="info">
+          TradingView's script did not load. That is usually a network or ad-blocker issue on this
+          device, not a problem with the app — the readings below are computed here and are
+          unaffected. The Chart page draws the same candles without any third party.
+        </Warn>
+      )}
+    </>
+  );
+}
+
+function LiveTab({ a, pair, customPair, pairLabel, tradeTf, bias, status, verdict, scen, digits, source, setTab }) {
+  const symbol = tvSymbolFor(pair, customPair);
+  const interval = TV_INTERVAL[tradeTf] || "60";
+  const tone = verdict ? verdict.tone : bias ? bias.tone : "flat";
+
+  return (
+    <div className="grid">
+      <Card
+        title={`${pairLabel} · ${tradeTf} · live`}
+        right={<div className="row" style={{ gap: 8 }}><span className="tag mono">{symbol}</span><SourceTag source={source} /></div>}
+      >
+        <TradingViewChart symbol={symbol} interval={interval} />
+        <p className="note mt">
+          The chart streams from TradingView. Every reading on this page is computed here from the
+          candles this app loaded, so a reading and the chart agree on instrument and timeframe but
+          come from different feeds — treat small price differences as normal, and never read a
+          level off the chart to the last pip.
+        </p>
+      </Card>
+
+      <div className="grid g2">
+        <Card title="What this app reads" accent={toneColor(tone)}>
+          <div className="grid g2">
+            <Stat label="Bias" value={bias ? bias.state : "—"} tone={bias ? bias.tone : "flat"} />
+            <Stat label="Status" value={status ? status.text : "—"} tone={status ? status.tone : "flat"} />
+          </div>
+          {verdict && (
+            <>
+              <div className="hr" />
+              <div className="lbl">Verdict</div>
+              <div className="num mt" style={{ fontSize: 17, fontWeight: 700, color: toneColor(verdict.tone) }}>{verdict.action}</div>
+              {verdict.reason && <p className="note" style={{ marginTop: 4 }}>{verdict.reason}</p>}
+              <div className="grid g2 mt">
+                <Stat label="Trigger" value={verdict.trigger || "—"} />
+                <Stat label="Invalidation" value={verdict.invalidation || "—"} tone="warn" />
+              </div>
+            </>
+          )}
+          <button className="why" style={{ marginTop: 10 }} onClick={() => setTab("desk")}>FULL TRADE DESK →</button>
+        </Card>
+
+        <Card title="Has anything proved itself?">
+          <p className="note">
+            A live chart shows what price did. It cannot tell you whether a rule that fires on it
+            has ever worked on data it was not fitted to. That question has its own page, and it
+            withholds a direction until the evidence clears every gate.
+          </p>
+          <button className="btn primary" style={{ marginTop: 10 }} onClick={() => setTab("check")}>RUN THE STRATEGY CHECK →</button>
+        </Card>
+      </div>
     </div>
   );
 }
