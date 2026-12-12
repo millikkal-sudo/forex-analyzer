@@ -1651,6 +1651,10 @@ const PROVIDERS = {
     site: "binance.com",
     keyHint: "Public market data, no key and no sign-up. Covers crypto, and PAXG/USDT as a gold proxy that tracks XAU/USD closely enough to read structure from.",
     noKey: true,
+    // Binance rejects any parameter it does not recognise with HTTP 400
+    // (-1104), so the cache-buster that every other provider tolerates has to
+    // be left off. cache: "no-store" already covers the browser cache.
+    noCacheBust: true,
     intervals: { "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1H": "1h", "4H": "4h", Daily: "1d", Weekly: "1w" },
     url({ symbol, tf, bars }) {
       const iv = this.intervals[tf];
@@ -1729,7 +1733,7 @@ async function fetchLive({ providerKey, key, symbol, tf, bars }) {
   try {
     // A cached response is indistinguishable from a stale market. Both the
     // browser cache and any proxy in between have to be told no.
-    const bust = (url.includes("?") ? "&" : "?") + "_=" + Date.now();
+    const bust = p.noCacheBust ? "" : (url.includes("?") ? "&" : "?") + "_=" + Date.now();
     res = await fetch(url + bust, { headers: { Accept: "application/json" }, cache: "no-store" });
   } catch (e) {
     throw new Error(
@@ -1739,7 +1743,13 @@ async function fetchLive({ providerKey, key, symbol, tf, bars }) {
   if (res.status === 401) throw new Error("The provider rejected the key (401). Check it was copied whole, with no trailing space.");
   if (res.status === 403) throw new Error("Refused with 403. Either the key is not valid for this symbol or plan, or something between the page and the provider is blocking the call. Try the key in a browser tab first: if the raw URL returns data there but not here, it is the sandbox, not the key.");
   if (res.status === 429) throw new Error("Rate limit hit (429). Free tiers usually allow only a handful of calls per minute — wait a minute, and turn auto-refresh off or slow it down.");
-  if (!res.ok) throw new Error(`The provider returned HTTP ${res.status}.`);
+  if (!res.ok) {
+    // The status alone rarely says what is actually wrong; providers put the
+    // real reason in the body.
+    let detail = "";
+    try { const t = await res.text(); const j = JSON.parse(t); detail = j.msg || j.message || t.slice(0, 160); } catch (e) { detail = ""; }
+    throw new Error(`The provider returned HTTP ${res.status}.${detail ? " " + detail : ""}`);
+  }
   let json;
   try { json = await res.json(); } catch (e) { throw new Error("The provider replied with something that was not JSON."); }
   const candles = p.parse(json);
