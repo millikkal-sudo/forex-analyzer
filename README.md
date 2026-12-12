@@ -6,7 +6,7 @@ candles you load; nothing is invented, and nothing here is a trade recommendatio
 ```
 .
 ├── api/candles.js      serverless route — keeps your market-data key off the browser
-├── src/App.jsx         the whole dashboard (analysis engine + UI, single file)
+├── src/App.jsx         the whole dashboard (analysis engine, strategy gate + UI, single file)
 ├── src/main.jsx        mount point + localStorage shim for the journal
 ├── index.html
 ├── vite.config.js
@@ -53,6 +53,37 @@ Then in the app: Chart input → Live feed → provider **"This app's own key (s
 Pick Twelve Data or TraderMade in the provider dropdown and paste a key into the app.
 Nothing is stored; the key lives in page memory until you reload. Fine for a private
 deployment, wrong for a public one — anyone can read it out of the network tab.
+
+## Strategy check
+
+The **Strategy check** page answers a different question from the rest of the app: not "what
+is price doing" but "has this rule earned the right to an opinion".
+
+Each strategy is re-fitted on past slices of the loaded candles, traded on the slices that
+follow, and then re-run on the same candles with their returns shuffled — same distribution,
+no time structure. It is allowed to print BUY or SELL only after clearing all five gates:
+
+| Gate | Threshold |
+| --- | --- |
+| Out-of-sample Sharpe | above 0.5 |
+| Out-of-sample trades | more than 20 |
+| Profitable folds | a majority |
+| Beats shuffled candles | p below 0.05 |
+| Fold agreement on today's call | 80% or more |
+
+Miss any one and the card shows NO SIGNAL with the reason. Fold agreement is the gate worth
+understanding: every fold fits its own parameters, so you end up with several parameter sets.
+If they all point the same way today, the call does not depend on which set won the
+optimisation. If they split, the signal is curve-fitting residue and is withheld even when
+the backtest looks healthy.
+
+The fold count adapts to how many candles are loaded, and a strategy whose slowest average
+cannot be fitted says how many bars it would need rather than failing silently. A 200-period
+average wants roughly 1,250 candles; set the bar count accordingly before fetching.
+
+Set the spread box to what your broker actually charges — gold is typically 20-40 pips
+against a major's 1-2, and slippage is modelled at 40% of it on top. Costs decide most
+verdicts on this page.
 
 ## Symbols
 

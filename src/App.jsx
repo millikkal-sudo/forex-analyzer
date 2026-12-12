@@ -1219,6 +1219,266 @@ function riskCalc({ balance, riskPct, entry, stop, target, pairKey, atr }) {
   return { risk, stopDist, rewardDist, pips, rewardPips, rr, units, lots, notional, leverage, potentialReward, dir, inst, warnings };
 }
 
+
+/* ============================== STRATEGY GATE ==============================
+   Everything else in this app reads the market. This reads the rules.
+
+   A rule that looks profitable on the candles it was tuned on has proved
+   nothing — that is what tuning does. So each strategy here is re-fitted on
+   past slices, traded on the untouched slices that follow, and then re-run on
+   the same candles with their returns shuffled, which keeps the distribution
+   and destroys the time structure any real edge depends on. A strategy is
+   allowed to name a direction only after it clears every gate. Anything less
+   shows NO SIGNAL, because an unproven rule's opinion is noise in a
+   confident font.                                                           */
+
+const GATES = { sharpe: 0.5, trades: 20, pValue: 0.05, agreement: 0.8 };
+
+/* Signal generators. Each returns one of -1 / 0 / +1 per bar, decided from
+   that bar's close. The simulator below fills on the NEXT bar's open, so
+   lookahead has to be introduced deliberately rather than by accident. */
+function sigBreakout(c, { entry, exit, trend }) {
+  const n = c.length, closes = c.map((k) => k.c);
+  const ma = emaSeries(closes, trend);
+  const out = new Array(n).fill(0);
+  let pos = 0;
+  for (let i = 1; i < n; i++) {
+    if (i < Math.max(entry, exit) + 1) { out[i] = 0; continue; }
+    let hiN = -Infinity, loN = Infinity, hiX = -Infinity, loX = Infinity;
+    for (let j = i - entry; j < i; j++) { if (c[j].h > hiN) hiN = c[j].h; if (c[j].l < loN) loN = c[j].l; }
+    for (let j = i - exit; j < i; j++) { if (c[j].h > hiX) hiX = c[j].h; if (c[j].l < loX) loX = c[j].l; }
+    const m = ma[i];
+    if (pos === 0 && m != null) {
+      if (c[i].c > hiN && c[i].c > m) pos = 1;
+      else if (c[i].c < loN && c[i].c < m) pos = -1;
+    } else if (pos === 1 && c[i].c < loX) pos = 0;
+    else if (pos === -1 && c[i].c > hiX) pos = 0;
+    out[i] = pos;
+  }
+  return out;
+}
+
+function sigReversion(c, { lookback, zIn, trend }) {
+  const n = c.length, closes = c.map((k) => k.c);
+  const ma = emaSeries(closes, trend);
+  const out = new Array(n).fill(0);
+  let pos = 0;
+  for (let i = lookback; i < n; i++) {
+    let sum = 0;
+    for (let j = i - lookback + 1; j <= i; j++) sum += closes[j];
+    const mean = sum / lookback;
+    let v = 0;
+    for (let j = i - lookback + 1; j <= i; j++) v += (closes[j] - mean) ** 2;
+    const sd = Math.sqrt(v / lookback);
+    const z = sd > 0 ? (closes[i] - mean) / sd : 0;
+    // Fading a move only survives while the slower trend is not driving it.
+    const quiet = ma[i] == null || Math.abs(closes[i] - ma[i]) < sd * 2;
+    if (pos === 0 && quiet) { if (z <= -zIn) pos = 1; else if (z >= zIn) pos = -1; }
+    else if (Math.abs(z) <= 0.5) pos = 0;
+    out[i] = pos;
+  }
+  return out;
+}
+
+function sigMomentum(c, { fast, slow, confirm }) {
+  const closes = c.map((k) => k.c);
+  const f = emaSeries(closes, fast), s = emaSeries(closes, slow), k = emaSeries(closes, confirm);
+  return closes.map((px, i) => {
+    if (f[i] == null || s[i] == null || k[i] == null) return 0;
+    if (f[i] > s[i] && px > k[i]) return 1;
+    if (f[i] < s[i] && px < k[i]) return -1;
+    return 0;
+  });
+}
+
+const STRATEGIES = [
+  { key: "breakout", name: "Trend breakout", fn: sigBreakout,
+    blurb: "Buys an N-bar high in an uptrend, sells an N-bar low in a downtrend, exits on the opposite shorter channel.",
+    grid: { entry: [20, 40, 55], exit: [10, 20], trend: [100, 200] } },
+  { key: "reversion", name: "Mean reversion", fn: sigReversion,
+    blurb: "Fades a stretched move back toward its mean, and stands aside while a slower trend is driving the stretch.",
+    grid: { lookback: [10, 20, 40], zIn: [1.5, 2.0, 2.5], trend: [100, 150] } },
+  { key: "momentum", name: "Momentum", fn: sigMomentum,
+    blurb: "Two-speed EMA cross, gated by a slower confirmation average.",
+    grid: { fast: [8, 12, 20], slow: [40, 50, 100], confirm: [150, 200] } },
+];
+
+function gridCombos(grid) {
+  const keys = Object.keys(grid);
+  return keys.reduce((acc, k) => acc.flatMap((row) => grid[k].map((v) => ({ ...row, [k]: v }))), [{}]);
+}
+
+/* Fills at the next open, stop checked against the bar's own range, size set
+   so a stop-out costs the same fraction of equity whatever the volatility. */
+function simulate(c, sig, { pip, spreadPips, slipPips, stopAtr = 2.5, trailAtr = 3.5, riskPct = 0.005 }) {
+  const n = c.length;
+  const atr = atrSeries(c, 14);
+  const cost = (spreadPips / 2 + slipPips) * pip;
+  const start = 100000;
+  let eq = start, dir = 0, units = 0, entry = 0, stop = 0, peak = start, maxDD = 0, trades = 0;
+  // Bar returns are measured against the previous bar's TOTAL equity, open
+  // position included. Measuring against cash made opening a trade look like a
+  // gain and closing it like a loss, which inflated Sharpe on any strategy
+  // that held positions for long stretches.
+  let prevTotal = start;
+  const rets = [];
+
+  for (let i = 1; i < n; i++) {
+    if (dir !== 0) {
+      const hit = dir > 0 ? c[i].l <= stop : c[i].h >= stop;
+      if (hit) {
+        const fill = stop - dir * cost;
+        eq += dir * (fill - entry) * units;
+        dir = 0; units = 0; trades++;
+      } else if (atr[i] != null) {
+        const t = (dir > 0 ? c[i].h : c[i].l) - dir * trailAtr * atr[i];
+        stop = dir > 0 ? Math.max(stop, t) : Math.min(stop, t);
+      }
+    }
+    const want = sig[i - 1] || 0;
+    if (dir !== 0 && want !== dir) {
+      const fill = c[i].o - dir * cost;
+      eq += dir * (fill - entry) * units;
+      dir = 0; units = 0; trades++;
+    }
+    if (dir === 0 && want !== 0 && atr[i] != null && atr[i] > 0) {
+      const dist = stopAtr * atr[i];
+      units = Math.min((eq * riskPct) / dist, (eq * 10) / c[i].o);
+      if (units > 0) { dir = want; entry = c[i].o + dir * cost; stop = entry - dir * dist; }
+    }
+    const mtm = dir !== 0 ? dir * (c[i].c - entry) * units : 0;
+    const equity = eq + mtm;
+    rets.push(prevTotal > 0 ? equity / prevTotal - 1 : 0);
+    prevTotal = equity;
+    if (equity > peak) peak = equity;
+    const dd = equity / peak - 1;
+    if (dd < maxDD) maxDD = dd;
+  }
+
+  const mean = rets.reduce((s, r) => s + r, 0) / (rets.length || 1);
+  const sd = Math.sqrt(rets.reduce((s, r) => s + (r - mean) ** 2, 0) / (rets.length || 1));
+  const perYear = 252;
+  return {
+    rets, trades, maxDD,
+    ret: eq / start - 1,
+    sharpe: sd > 0 ? (mean / sd) * Math.sqrt(perYear) : 0,
+  };
+}
+
+/* Shuffling the bar-to-bar returns keeps the distribution and destroys the
+   order. A strategy that still scores well on that was reading its own
+   parameters, not the market. */
+function shuffleCandles(c, rnd) {
+  const r = [];
+  for (let i = 1; i < c.length; i++) r.push(Math.log(c[i].c / c[i - 1].c));
+  for (let i = r.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [r[i], r[j]] = [r[j], r[i]]; }
+  const out = [{ ...c[0] }];
+  let px = c[0].c;
+  for (let i = 0; i < r.length; i++) {
+    const prev = px;
+    px = px * Math.exp(r[i]);
+    const src = c[i + 1];
+    const up = src.h / src.c, dn = src.l / src.c;
+    out.push({ t: src.t, o: prev, h: px * up, l: px * dn, c: px, v: null });
+  }
+  return out;
+}
+
+/* A fold has to hold enough bars to warm the strategy's slowest average twice
+   over and still leave an untouched tail to trade. Rather than refuse outright
+   on a short series, drop to fewer folds — and when even two will not fit, say
+   how many bars it would take instead of just failing. */
+function foldPlan(n, warmup) {
+  const perFold = Math.ceil((warmup * 2) / 0.65);
+  for (let f = 5; f >= 2; f--) if (Math.floor(n / f) >= perFold) return { folds: f, need: perFold * f };
+  return { folds: 0, need: perFold * 2 };
+}
+
+function screenStrategy(strat, candles, costs) {
+  const n = candles.length;
+  const combos = gridCombos(strat.grid);
+  const warmup = Math.max(...Object.values(strat.grid).flat().filter((v) => v > 5), 50);
+  const plan = foldPlan(n, warmup);
+  if (!plan.folds) {
+    return { ...strat, ok: false, signal: null, rows: [],
+      reasons: [`This strategy's slowest average is ${warmup} bars, so testing it needs about ${plan.need.toLocaleString()} candles. You have ${n.toLocaleString()}. Raise the bar count in the left panel and fetch again.`] };
+  }
+  const folds = plan.folds;
+  const seg = Math.floor(n / folds);
+  const rows = [], oosRets = [];
+
+  for (let k = 0; k < folds; k++) {
+    const lo = k * seg, hi = k === folds - 1 ? n : (k + 1) * seg;
+    const split = lo + Math.floor((hi - lo) * 0.65);
+    const train = candles.slice(lo, split), test = candles.slice(split, hi);
+    if (train.length < warmup * 2 || test.length < warmup / 2) continue;
+
+    let best = null;
+    for (const p of combos) {
+      const r = simulate(train, strat.fn(train, p), costs);
+      const score = r.maxDD < 0 ? r.ret / Math.abs(r.maxDD) : r.ret;
+      if (!best || score > best.score) best = { score, p, trades: r.trades };
+    }
+    const oos = simulate(test, strat.fn(test, best.p), costs);
+    oosRets.push(...oos.rets);
+    rows.push({ fold: k + 1, params: best.p, ret: oos.ret, trades: oos.trades, maxDD: oos.maxDD });
+  }
+
+  if (!rows.length) {
+    return { ...strat, ok: false, signal: null, rows: [],
+      reasons: [`No fold held enough candles to both fit and test this strategy. About ${plan.need.toLocaleString()} are needed; you have ${n.toLocaleString()}.`] };
+  }
+
+  const mean = oosRets.reduce((s, r) => s + r, 0) / oosRets.length;
+  const sd = Math.sqrt(oosRets.reduce((s, r) => s + (r - mean) ** 2, 0) / oosRets.length);
+  const sharpe = sd > 0 ? (mean / sd) * Math.sqrt(252) : 0;
+  const totalTrades = rows.reduce((s, r) => s + r.trades, 0);
+  const won = rows.filter((r) => r.ret > 0).length;
+
+  // Each fold fitted its own parameters. Whether they agree on TODAY matters
+  // more than whether the numbers matched: agreement means the call does not
+  // depend on which parameter set happened to win the optimisation.
+  const votes = rows.map((r) => {
+    const s = strat.fn(candles, r.params);
+    const v = s[s.length - 1] || 0;
+    return v > 0 ? "buy" : v < 0 ? "sell" : "flat";
+  });
+  const tally = votes.reduce((m, v) => ({ ...m, [v]: (m[v] || 0) + 1 }), {});
+  const modal = Object.keys(tally).sort((a, b) => tally[b] - tally[a])[0];
+  const agreement = tally[modal] / votes.length;
+
+  const consensus = {};
+  for (const key of Object.keys(strat.grid)) {
+    const counts = rows.reduce((m, r) => ({ ...m, [r.params[key]]: (m[r.params[key]] || 0) + 1 }), {});
+    consensus[key] = Number(Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0]);
+  }
+
+  const rnd = mulberry(20240517);
+  let beaten = 0;
+  const TRIALS = 20;
+  for (let i = 0; i < TRIALS; i++) {
+    const fake = shuffleCandles(candles, rnd);
+    if (simulate(fake, strat.fn(fake, consensus), costs).sharpe >= sharpe) beaten++;
+  }
+  const pValue = beaten / TRIALS;
+
+  const reasons = [];
+  if (sharpe < GATES.sharpe) reasons.push(`Out-of-sample Sharpe ${sharpe.toFixed(2)} is below ${GATES.sharpe}.`);
+  if (totalTrades < GATES.trades) reasons.push(`Only ${totalTrades} out-of-sample trades — too few to judge.`);
+  if (won <= rows.length / 2) reasons.push(`Only ${won} of ${rows.length} out-of-sample folds made money.`);
+  if (pValue > GATES.pValue) reasons.push(`Shuffled candles beat it ${Math.round(pValue * 100)}% of the time.`);
+  if (agreement < GATES.agreement) reasons.push(`The fold-fitted parameter sets disagree on today's call (${Math.round(agreement * 100)}% agree).`);
+
+  const ok = reasons.length === 0;
+  return {
+    ...strat, ok, rows, consensus, sharpe, totalTrades, won, pValue, agreement,
+    maxDD: Math.min(...rows.map((r) => r.maxDD)),
+    ret: rows.reduce((s, r) => s + r.ret, 0),
+    signal: ok ? modal : null,
+    reasons,
+  };
+}
+
 /* ========================== ILLUSTRATIVE DATA SOURCE ======================= */
 function mulberry(seed) { let a = seed >>> 0; return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
@@ -1516,6 +1776,7 @@ const ICON_PATHS = {
   learn: <><path d="M4 5.5A2.5 2.5 0 016.5 3H19v15H6.5A2.5 2.5 0 004 20.5z" /><path d="M19 18v3H6.5" /></>,
   journal: <><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></>,
   scalp: <path d="M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12z" />,
+  gate: <><path d="M5 12h4l2-5 2 10 2-5h4" /><rect x="3" y="4" width="18" height="16" rx="2" /></>,
 };
 /** A colour key that matches how the layer actually appears on the chart. */
 function Swatch({ sp }) {
@@ -1949,7 +2210,7 @@ function ChartPanel({ a, digits, layers, scenarioLines }) {
 /* ------------------------------------------------- navigation, by workflow -- */
 const NAV_GROUPS = [
   { stage: "Decide", items: [["desk", "Trade desk", "scenarios"], ["scalp", "Scalping", "scalp"], ["chart", "Chart", "analyzer"]] },
-  { stage: "Detail", items: [["detail", "Breakdown", "learn"], ["risk", "Risk calc", "risk"], ["journal", "Journal", "journal"]] },
+  { stage: "Detail", items: [["check", "Strategy check", "gate"], ["detail", "Breakdown", "learn"], ["risk", "Risk calc", "risk"], ["journal", "Journal", "journal"]] },
 ];
 /* Bump this whenever behaviour changes. It is rendered in the rail footer so a
    screenshot always says which build produced it. */
@@ -2038,7 +2299,11 @@ export default function ForexAnalyzer() {
   /* ---- DATA LAYER ---- */
   const rawAll = useMemo(() => {
     if (source === "live" && live.candles && live.candles.length >= 30) return live.candles;
-    return makeIllustrative(pair, tradeTf, 620, seedNum);
+    // 620 bars was enough to draw a chart but not to walk-forward a strategy
+    // across folds, which left the Strategy check unusable until a live key
+    // was attached. The level map uses a fixed window, so the extra history
+    // changes nothing the other pages read.
+    return makeIllustrative(pair, tradeTf, 3000, seedNum);
   }, [source, live.candles, pair, tradeTf, seedNum]);
 
   /* The newest candle a provider sends is still open: its high, low and close
@@ -2357,6 +2622,7 @@ export default function ForexAnalyzer() {
             {a && tab === "chart" && <ChartTab {...{ a, digits, layers, setLayers, scenarioLines, ladder, htfTf, tradeTf: tfMismatch ? nativeTf : tradeTf, openWhy, setOpenWhy }} />}
             {a && tab === "detail" && <DetailTab {...{ a, led, scen, bias, status, ladder, htf, digits, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, htfTf, openWhy, setOpenWhy, teach, setTeach, source, quality }} />}
             {a && tab === "risk" && <RiskTab {...{ a, scen, digits, pair, pairLabel, events, setEvents, eventDraft, setEventDraft, cal, loadCalendar }} />}
+            {a && tab === "check" && <CheckTab {...{ a, pair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, source, openWhy, setOpenWhy }} />}
             {tab === "journal" && <JournalTab {...{ pairLabel, tradeTf, digits }} />}
           </div>
 
@@ -2365,6 +2631,183 @@ export default function ForexAnalyzer() {
           </footer>
         </div>
       </main>
+    </div>
+  );
+}
+
+/* ============================== CHECK TAB ================================== */
+function GateRow({ label, ok, detail }) {
+  return (
+    <div className="row" style={{ gap: 8, alignItems: "baseline" }}>
+      <span style={{ color: ok ? T.bull : T.bear, fontWeight: 700, width: 14 }}>{ok ? "✓" : "✕"}</span>
+      <span className="lbl" style={{ minWidth: 150 }}>{label}</span>
+      <span className="mono" style={{ fontSize: 12.5, color: ok ? T.text : T.dim }}>{detail}</span>
+    </div>
+  );
+}
+
+function StrategyCard({ r, digits, openWhy, setOpenWhy }) {
+  const tone = r.ok ? (r.signal === "buy" ? "bull" : r.signal === "sell" ? "bear" : "flat") : "flat";
+  const call = r.ok ? r.signal.toUpperCase() : "NO SIGNAL";
+  const params = r.consensus ? Object.entries(r.consensus).map(([k, v]) => `${k}=${v}`).join("  ") : "—";
+
+  return (
+    <Card
+      accent={r.ok ? toneColor(tone) : undefined}
+      title={r.name}
+      right={
+        <div className="row" style={{ gap: 8 }}>
+          <Pill tone={r.ok ? "bull" : "flat"}>{r.ok ? "proven on this data" : "not proven"}</Pill>
+          <span className="num" style={{ fontSize: 20, fontWeight: 700, color: toneColor(tone) }}>{call}</span>
+        </div>
+      }
+    >
+      <p className="note">{r.blurb}</p>
+
+      {r.rows.length > 0 && (
+        <>
+          <div className="grid g4 mt">
+            <Stat label="OOS Sharpe" value={r.sharpe.toFixed(2)} tone={r.sharpe >= GATES.sharpe ? "bull" : "flat"} />
+            <Stat label="OOS trades" value={r.totalTrades} />
+            <Stat label="Folds won" value={`${r.won}/${r.rows.length}`} />
+            <Stat label="Worst drawdown" value={`${(r.maxDD * 100).toFixed(1)}%`} />
+          </div>
+          <div className="grid g2 mt">
+            <Stat label="vs shuffled candles" value={`p = ${r.pValue.toFixed(2)}`} sub="how often noise scored as well" />
+            <Stat label="Fold agreement" value={`${Math.round(r.agreement * 100)}%`} sub="do the fitted parameter sets agree today" />
+          </div>
+        </>
+      )}
+
+      {r.reasons.length > 0 && (
+        <Warn level={r.rows.length ? "med" : "info"}>
+          <b>Withheld because:</b>
+          <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+            {r.reasons.map((x, i) => <li key={i} style={{ margin: "3px 0" }}>{x}</li>)}
+          </ul>
+        </Warn>
+      )}
+
+      {r.rows.length > 0 && (
+        <>
+          <Why id={`gate-${r.key}`} open={openWhy} setOpen={setOpenWhy}>
+            Each fold fits this strategy's parameters on the first 65% of its slice and trades the
+            rest, which the fitting never saw. The folds below show what each fitted set did on its
+            own untouched slice. Parameters that differ between folds are normal — what matters is
+            whether they still point the same way today, which is the agreement figure above.
+          </Why>
+          {openWhy === `gate-${r.key}` && (
+            <table className="tbl mt">
+              <thead><tr><th>Fold</th><th>Parameters</th><th>OOS return</th><th>Trades</th><th>Max DD</th></tr></thead>
+              <tbody>
+                {r.rows.map((f) => (
+                  <tr key={f.fold}>
+                    <td>{f.fold}</td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>{Object.entries(f.params).map(([k, v]) => `${k}=${v}`).join("  ")}</td>
+                    <td style={{ color: f.ret > 0 ? T.bull : T.bear }}>{(f.ret * 100).toFixed(1)}%</td>
+                    <td>{f.trades}</td>
+                    <td>{(f.maxDD * 100).toFixed(1)}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <p className="note mt">Consensus parameters: <span className="mono">{params}</span></p>
+        </>
+      )}
+    </Card>
+  );
+}
+
+function CheckTab({ a, pair, pairLabel, tradeTf, source, openWhy, setOpenWhy }) {
+  const [results, setResults] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [spread, setSpread] = useState(() => (pair === "XAU/USD" ? 30 : 1.2));
+  const inst = INSTRUMENTS[pair] || INSTRUMENTS["Custom pair"];
+
+  useEffect(() => { setResults(null); }, [a, pair, tradeTf]);
+
+  const run = () => {
+    setBusy(true);
+    // Hand the browser a frame to paint the busy state before the walk-forward
+    // takes the thread for a second or two.
+    setTimeout(() => {
+      const costs = { pip: inst.pip, spreadPips: nz(Number(spread), 1), slipPips: nz(Number(spread), 1) * 0.4 };
+      try { setResults(STRATEGIES.map((s) => screenStrategy(s, a.candles, costs))); }
+      catch (e) { setResults([{ key: "err", name: "Strategy check", blurb: "", ok: false, rows: [], reasons: [String(e.message || e)], signal: null }]); }
+      setBusy(false);
+    }, 30);
+  };
+
+  const passed = results ? results.filter((r) => r.ok) : [];
+
+  return (
+    <div className="grid">
+      <Card title="Strategy check" right={<SourceTag source={source} />}>
+        <p className="note">
+          Every other page here reads the market. This one reads the rules. Each strategy is
+          re-fitted on past slices of the loaded candles, traded on the slices that follow, then
+          re-run on the same candles with their returns shuffled. A strategy is allowed to say buy
+          or sell only after clearing all five gates below. Anything less shows NO SIGNAL and the
+          reason, because an unproven rule's opinion is noise in a confident font.
+        </p>
+
+        <div className="grid g2 mt">
+          <div>
+            <div className="lbl">Spread, in pips</div>
+            <input value={spread} onChange={(e) => setSpread(e.target.value)} inputMode="decimal" />
+            <p className="note" style={{ marginTop: 4 }}>
+              What your broker actually charges on {pairLabel}. Gold is typically 20–40; a major is 1–2.
+              Slippage is modelled at 40% of it on top.
+            </p>
+          </div>
+          <div>
+            <div className="lbl">Candles loaded</div>
+            <div className="num" style={{ fontSize: 19, fontWeight: 600 }}>{a.candles.length}</div>
+            <p className="note" style={{ marginTop: 4 }}>
+              {a.candles.length < 1250
+                ? "A 200-period average needs about 1,250 candles before it can be fitted and tested across folds. Raise the bar count above and fetch again, or the slower strategies will fail on history rather than on merit."
+                : `Enough for ${foldPlan(a.candles.length, 200).folds} folds with room to warm up the slowest average.`}
+            </p>
+          </div>
+        </div>
+
+        <div className="row mt">
+          <button className="btn primary" onClick={run} disabled={busy}>
+            {busy ? "TESTING…" : results ? "RE-RUN CHECK" : "RUN STRATEGY CHECK"}
+          </button>
+          {results && !busy && (
+            <span className="tag">{passed.length} of {results.length} cleared the gate</span>
+          )}
+        </div>
+
+        <div className="hr" />
+        <div className="lbl">The gates</div>
+        <div className="grid mt" style={{ gap: 4 }}>
+          <GateRow label="Out-of-sample Sharpe" ok detail={`above ${GATES.sharpe}`} />
+          <GateRow label="Out-of-sample trades" ok detail={`more than ${GATES.trades}`} />
+          <GateRow label="Profitable folds" ok detail="a majority of them" />
+          <GateRow label="Beats shuffled candles" ok detail={`p below ${GATES.pValue}`} />
+          <GateRow label="Fold agreement today" ok detail={`${GATES.agreement * 100}% or more`} />
+        </div>
+      </Card>
+
+      {busy && <Card><p className="note">Walk-forwarding {STRATEGIES.length} strategies and re-running each on 20 shuffled series. A second or two.</p></Card>}
+
+      {results && results.map((r) => (
+        <StrategyCard key={r.key} r={r} digits={inst.digits} openWhy={openWhy} setOpenWhy={setOpenWhy} />
+      ))}
+
+      {results && passed.length === 0 && !busy && (
+        <Card accent={T.warn} title="Nothing cleared">
+          <p className="note">
+            That is a result, not a failure of the tool. On {pairLabel} {tradeTf} with a {spread}-pip
+            spread, none of these rules survived data they were not fitted on. Widening the gates
+            until something passes is how a backtest becomes a story — the honest move is to change
+            the instrument, the timeframe, or the strategy, and check again.
+          </p>
+        </Card>
+      )}
     </div>
   );
 }
