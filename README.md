@@ -54,7 +54,36 @@ Pick Twelve Data or TraderMade in the provider dropdown and paste a key into the
 Nothing is stored; the key lives in page memory until you reload. Fine for a private
 deployment, wrong for a public one — anyone can read it out of the network tab.
 
-## How the three pages fit together
+## Scanner and the indicator score
+
+The **Scanner** page asks the question that comes before "what is EUR/USD doing": is anything
+worth opening at all right now.
+
+It scores six markets — gold via PAXG, Bitcoin, Ethereum, Solana, XRP, BNB — on one fixed
+rule set (EMA 20/50/200 trend, MACD, RSI 14, Bollinger 20/2, ATR 14), ranks them by conviction
+rather than direction, and shows the same score for gold across 15m, 1H, 4H and Daily. The
+score runs -100 to +100 and is a share of what those rules can say, not a probability. Every
+point is itemised underneath it, because a score with no visible reasons is a number to be
+talked into believing.
+
+This is a deliberately shallower read than the structure ledger on the Trade desk. It exists
+because structure cannot be compared between instruments and a single bounded number can.
+A high score is not a tested edge — the Strategy check is the page that answers that.
+
+Alongside the score the page shows the levels the rule set implies: stop at 1.5 x ATR,
+target 1 at 1R, target 2 at 2R, and only when the score is actually taking a side.
+
+## Data without a key
+
+**Binance** is available as a provider and needs no key, no sign-up and no server route. It
+covers crypto, and PAXG/USDT stands in for gold — PAXG is redeemable for allocated gold, so
+it tracks spot closely enough to read trend and structure from, but it is not a tradable gold
+price and should never be used as an execution level.
+
+That means the app runs on real candles out of the box. Twelve Data and TraderMade are still
+there for actual forex pairs and for XAU/USD proper, and still need their own key.
+
+## How the pages fit together
 
 The sticky verdict bar carries an **Evidence** field that is visible from every page. Until
 the Strategy check has run it reads "not checked yet" and links there. Once it has, it says

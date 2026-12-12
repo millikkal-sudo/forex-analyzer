@@ -1220,6 +1220,81 @@ function riskCalc({ balance, riskPct, entry, stop, target, pairKey, atr }) {
 }
 
 
+
+/* ============================ INDICATOR SCORE =============================
+   The confluence ledger elsewhere in this app reads market structure, which is
+   the better read but is not comparable between instruments. This is a plain
+   indicator score on a fixed rule set, bounded to -100..+100, so one market can
+   be ranked against another and one timeframe against another. Every point is
+   itemised: a score with no visible reasons is a number to be talked into
+   believing.                                                                */
+
+function bollinger(closes, period = 20, mult = 2) {
+  const n = closes.length;
+  if (n < period) return null;
+  const slice = closes.slice(n - period);
+  const mean = slice.reduce((s, v) => s + v, 0) / period;
+  const sd = Math.sqrt(slice.reduce((s, v) => s + (v - mean) ** 2, 0) / period);
+  return { mid: mean, upper: mean + mult * sd, lower: mean - mult * sd, sd };
+}
+
+function indicatorScore(candles) {
+  if (!candles || candles.length < 60) return null;
+  const closes = candles.map((k) => k.c);
+  const px = closes[closes.length - 1];
+  const e20 = last(emaSeries(closes, 20)), e50 = last(emaSeries(closes, 50)), e200 = last(emaSeries(closes, 200));
+  const rsiArr = rsiSeries(closes, 14), rsi = last(rsiArr);
+  const macd = macdSeries(closes);
+  const atrArr = atrSeries(candles, 14), atr = last(atrArr);
+  const bb = bollinger(closes, 20, 2);
+
+  const reasons = [];
+  const add = (text, pts) => { if (pts) reasons.push({ text, pts }); };
+
+  if (e50 != null && e200 != null) add(e50 > e200 ? "Trend: EMA50 above EMA200" : "Trend: EMA50 below EMA200", e50 > e200 ? 2 : -2);
+  if (e20 != null) add(px > e20 ? "Price above EMA20" : "Price below EMA20", px > e20 ? 1 : -1);
+  if (e50 != null) add(px > e50 ? "Price above EMA50" : "Price below EMA50", px > e50 ? 1 : -1);
+
+  if (macd && macd.hist && macd.hist.length > 1) {
+    const h = last(macd.hist), prev = macd.hist[macd.hist.length - 2];
+    if (h != null) add(h > 0 ? "MACD histogram positive" : "MACD histogram negative", h > 0 ? 1 : -1);
+    if (h != null && prev != null) add(h > prev ? "MACD momentum rising" : "MACD momentum falling", h > prev ? 0.5 : -0.5);
+  }
+
+  if (rsi != null) {
+    if (rsi >= 70) add(`RSI ${rsi.toFixed(0)} overbought`, -1);
+    else if (rsi <= 30) add(`RSI ${rsi.toFixed(0)} oversold`, 1);
+    else if (rsi > 55) add(`RSI ${rsi.toFixed(0)} bullish zone`, 1);
+    else if (rsi < 45) add(`RSI ${rsi.toFixed(0)} bearish zone`, -1);
+    else add(`RSI ${rsi.toFixed(0)} neutral`, 0);
+  }
+
+  if (bb) {
+    if (px > bb.upper) add("Closed above the upper Bollinger band", -0.5);
+    else if (px < bb.lower) add("Closed below the lower Bollinger band", 0.5);
+    else add(px > bb.mid ? "Above the Bollinger mid" : "Below the Bollinger mid", px > bb.mid ? 0.5 : -0.5);
+  }
+
+  // The cap is the sum of every rule's magnitude, so the score is a share of
+  // what this rule set can say rather than an arbitrary number out of 100.
+  const maxPts = 2 + 1 + 1 + 1 + 0.5 + 1 + 0.5;
+  const raw = reasons.reduce((s, r) => s + r.pts, 0);
+  const score = Math.round(Math.max(-1, Math.min(1, raw / maxPts)) * 100);
+  const label = score >= 50 ? "Strong buy" : score >= 20 ? "Buy" : score <= -50 ? "Strong sell" : score <= -20 ? "Sell" : "Neutral";
+  const tone = score >= 20 ? "bull" : score <= -20 ? "bear" : "flat";
+  const dir = score >= 20 ? 1 : score <= -20 ? -1 : 0;
+
+  // Levels are only meaningful when the score is actually taking a side.
+  const levels = dir && atr ? {
+    price: px,
+    stop: px - dir * 1.5 * atr,
+    t1: px + dir * 1.5 * atr,
+    t2: px + dir * 3 * atr,
+  } : null;
+
+  return { score, label, tone, dir, rsi, atr, reasons, levels };
+}
+
 /* ============================== STRATEGY GATE ==============================
    Everything else in this app reads the market. This reads the rules.
 
@@ -1535,6 +1610,23 @@ function assessQuality(a, ladder, source) {
 const pad2 = (n) => String(n).padStart(2, "0");
 const tmStamp = (d, dateOnly) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}` + (dateOnly ? "" : `-${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`);
 
+/* Binance lists spot pairs against USDT, not USD, and has no FX. PAXG is a
+   token redeemable for allocated gold, so PAXG/USDT tracks spot gold closely
+   enough to read structure from — close enough for levels and trend, not for
+   execution prices. */
+const BINANCE_MAP = {
+  "BTC/USD": "BTCUSDT", "ETH/USD": "ETHUSDT", "SOL/USD": "SOLUSDT",
+  "XRP/USD": "XRPUSDT", "BNB/USD": "BNBUSDT", "XAU/USD": "PAXGUSDT",
+};
+function binanceSymbol(symbol) {
+  const key = String(symbol).toUpperCase().trim();
+  if (BINANCE_MAP[key]) return BINANCE_MAP[key];
+  const raw = key.replace(/[^A-Z]/g, "");
+  if (/USDT$/.test(raw)) return raw;
+  if (/USD$/.test(raw)) return raw.replace(/USD$/, "USDT");
+  return null;
+}
+
 const PROVIDERS = {
   server: {
     label: "This app's own key (server-side)",
@@ -1550,6 +1642,26 @@ const PROVIDERS = {
       const rows = (j && j.candles) || [];
       if (!rows.length) throw new Error("The server route returned no candles. Check the API key environment variable is set in your Vercel project and redeployed.");
       return rows.map((r) => ({ t: Number(r.t), o: Number(r.o), h: Number(r.h), l: Number(r.l), c: Number(r.c), v: r.v == null ? null : Number(r.v) }))
+        .filter((r) => [r.o, r.h, r.l, r.c].every(Number.isFinite))
+        .sort((a, b) => a.t - b.t);
+    },
+  },
+  binance: {
+    label: "Binance (no key needed)",
+    site: "binance.com",
+    keyHint: "Public market data, no key and no sign-up. Covers crypto, and PAXG/USDT as a gold proxy that tracks XAU/USD closely enough to read structure from.",
+    noKey: true,
+    intervals: { "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1H": "1h", "4H": "4h", Daily: "1d", Weekly: "1w" },
+    url({ symbol, tf, bars }) {
+      const iv = this.intervals[tf];
+      if (!iv) throw new Error(`Binance has no ${tf} interval.`);
+      const sym = binanceSymbol(symbol);
+      if (!sym) throw new Error(`Binance does not list ${symbol}. It covers crypto, and PAXG/USDT stands in for gold.`);
+      return `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${iv}&limit=${Math.min(bars, 1000)}`;
+    },
+    parse(j) {
+      if (!Array.isArray(j)) throw new Error(j && j.msg ? String(j.msg) : "Binance returned something that was not a candle list.");
+      return j.map((k) => ({ t: Number(k[0]), o: Number(k[1]), h: Number(k[2]), l: Number(k[3]), c: Number(k[4]), v: Number(k[5]) }))
         .filter((r) => [r.o, r.h, r.l, r.c].every(Number.isFinite))
         .sort((a, b) => a.t - b.t);
     },
@@ -1778,6 +1890,7 @@ const ICON_PATHS = {
   scalp: <path d="M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12z" />,
   gate: <><path d="M5 12h4l2-5 2 10 2-5h4" /><rect x="3" y="4" width="18" height="16" rx="2" /></>,
   live: <><circle cx="12" cy="12" r="3" /><path d="M4.5 9a9 9 0 000 6M19.5 9a9 9 0 010 6M7.5 7a13 13 0 000 10M16.5 7a13 13 0 010 10" /></>,
+  scan: <><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5M8 11h6M11 8v6" /></>,
 };
 /** A colour key that matches how the layer actually appears on the chart. */
 function Swatch({ sp }) {
@@ -2210,7 +2323,7 @@ function ChartPanel({ a, digits, layers, scenarioLines }) {
 
 /* ------------------------------------------------- navigation, by workflow -- */
 const NAV_GROUPS = [
-  { stage: "Decide", items: [["live", "Live chart", "live"], ["desk", "Trade desk", "scenarios"], ["scalp", "Scalping", "scalp"], ["chart", "Chart", "analyzer"]] },
+  { stage: "Decide", items: [["live", "Live chart", "live"], ["scan", "Scanner", "scan"], ["desk", "Trade desk", "scenarios"], ["scalp", "Scalping", "scalp"], ["chart", "Chart", "analyzer"]] },
   { stage: "Detail", items: [["check", "Strategy check", "gate"], ["detail", "Breakdown", "learn"], ["risk", "Risk calc", "risk"], ["journal", "Journal", "journal"]] },
 ];
 /* Bump this whenever behaviour changes. It is rendered in the rail footer so a
@@ -2380,7 +2493,8 @@ export default function ForexAnalyzer() {
 
   /* ---- live feed ---- */
   const runFetch = useCallback(async () => {
-    if (!PROVIDERS[live.provider].serverSide && !live.key.trim()) { setLive((s) => ({ ...s, status: "error", error: "Enter your API key first." })); return; }
+    const prov = PROVIDERS[live.provider];
+    if (!prov.serverSide && !prov.noKey && !live.key.trim()) { setLive((s) => ({ ...s, status: "error", error: "Enter your API key first." })); return; }
     setLive((s) => ({ ...s, status: "loading", error: null }));
     try {
       const { candles, serverNow, lagMs } = await fetchLive({ providerKey: live.provider, key: live.key.trim(), symbol: pairLabel, tf: tradeTf, bars: Number(live.bars) || 500 });
@@ -2480,7 +2594,7 @@ export default function ForexAnalyzer() {
           <select style={{ marginTop: 7 }} value={live.provider} onChange={(e) => setLive((s) => ({ ...s, provider: e.target.value, error: null }))}>
             {Object.entries(PROVIDERS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
           </select>
-          {!PROVIDERS[live.provider].serverSide && (
+          {!PROVIDERS[live.provider].serverSide && !PROVIDERS[live.provider].noKey && (
             <input style={{ marginTop: 6 }} type="password" value={live.key} placeholder="API key" autoComplete="off"
               onChange={(e) => setLive((s) => ({ ...s, key: e.target.value, error: null }))} />
           )}
@@ -2529,7 +2643,10 @@ export default function ForexAnalyzer() {
             </p>
           )}
           {!PROVIDERS[live.provider].serverSide && (
-            <p className="note" style={{ marginTop: 8, fontSize: 11 }}>{PROVIDERS[live.provider].keyHint} The key stays in this page's memory — never saved, never sent anywhere but {PROVIDERS[live.provider].label}.</p>
+            <p className="note" style={{ marginTop: 8, fontSize: 11 }}>
+              {PROVIDERS[live.provider].keyHint}
+              {!PROVIDERS[live.provider].noKey && ` The key stays in this page's memory — never saved, never sent anywhere but ${PROVIDERS[live.provider].label}.`}
+            </p>
           )}
         </div>
 
@@ -2659,6 +2776,7 @@ export default function ForexAnalyzer() {
             {a && tab === "chart" && <ChartTab {...{ a, digits, layers, setLayers, scenarioLines, ladder, htfTf, tradeTf: tfMismatch ? nativeTf : tradeTf, openWhy, setOpenWhy }} />}
             {a && tab === "detail" && <DetailTab {...{ a, led, scen, bias, status, ladder, htf, digits, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, htfTf, openWhy, setOpenWhy, teach, setTeach, source, quality }} />}
             {a && tab === "risk" && <RiskTab {...{ a, scen, digits, pair, pairLabel, events, setEvents, eventDraft, setEventDraft, cal, loadCalendar }} />}
+            {a && tab === "scan" && <ScannerTab {...{ a, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, digits }} />}
             {a && tab === "live" && <LiveTab {...{ a, pair, customPair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, bias, status, verdict, scen, digits, source, setTab, gateVerdict }} />}
             {a && tab === "check" && <CheckTab {...{ a, pair, pairLabel, tradeTf: tfMismatch ? nativeTf : tradeTf, source, openWhy, setOpenWhy, results: gate, busy: gateBusy, runGate }} />}
             {tab === "journal" && <JournalTab {...{ pairLabel, tradeTf, digits }} />}
@@ -2669,6 +2787,177 @@ export default function ForexAnalyzer() {
           </footer>
         </div>
       </main>
+    </div>
+  );
+}
+
+/* ============================== SCANNER TAB ===============================
+   Everything else here looks at one instrument. This looks across several and
+   ranks them, which is the question that actually comes first: not "what is
+   EUR/USD doing" but "is anything worth opening at all right now".
+
+   Binance serves these without a key, so the page works on real candles before
+   anyone has pasted anything. Gold rides on PAXG/USDT, which tracks spot gold
+   closely enough to rank against crypto but is not a tradable gold price.     */
+
+const SCAN_MARKETS = [
+  { label: "Gold (PAXG)", symbol: "XAU/USD", via: "binance" },
+  { label: "Bitcoin", symbol: "BTC/USD", via: "binance" },
+  { label: "Ethereum", symbol: "ETH/USD", via: "binance" },
+  { label: "Solana", symbol: "SOL/USD", via: "binance" },
+  { label: "XRP", symbol: "XRP/USD", via: "binance" },
+  { label: "BNB", symbol: "BNB/USD", via: "binance" },
+];
+
+const LADDER_TFS = ["15m", "1H", "4H", "Daily"];
+
+function ScoreGauge({ score, label, tone }) {
+  const pct = (score + 100) / 2;
+  return (
+    <div>
+      <div className="row" style={{ gap: 10, alignItems: "center" }}>
+        <span className="sigact" style={{ background: toneColor(tone), color: T.ink, fontSize: 16 }}>{label}</span>
+        <span className="num" style={{ fontSize: 22, fontWeight: 700, color: toneColor(tone) }}>{score > 0 ? `+${score}` : score}</span>
+      </div>
+      <div style={{ marginTop: 10, height: 6, borderRadius: 99, background: `linear-gradient(90deg, ${T.bear}, ${T.line} 50%, ${T.bull})`, position: "relative" }}>
+        <div style={{ position: "absolute", left: `calc(${pct}% - 3px)`, top: -3, width: 6, height: 12, borderRadius: 2, background: T.text }} />
+      </div>
+      <div className="row spread" style={{ marginTop: 4 }}>
+        <span className="lbl" style={{ margin: 0 }}>Strong sell</span>
+        <span className="lbl" style={{ margin: 0 }}>Strong buy</span>
+      </div>
+    </div>
+  );
+}
+
+function ScannerTab({ a, pairLabel, tradeTf, digits }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [ladder, setLadder] = useState(null);
+
+  const here = useMemo(() => (a ? indicatorScore(a.candles) : null), [a]);
+
+  const scan = useCallback(async () => {
+    setBusy(true);
+    const out = [];
+    for (const m of SCAN_MARKETS) {
+      try {
+        const { candles } = await fetchLive({ providerKey: m.via, key: "", symbol: m.symbol, tf: tradeTf, bars: 300 });
+        const sc = indicatorScore(candles);
+        out.push({ ...m, price: last(candles).c, score: sc ? sc.score : null, signal: sc ? sc.label : "—", tone: sc ? sc.tone : "flat" });
+      } catch (e) {
+        out.push({ ...m, price: null, score: null, signal: "Unavailable", tone: "flat" });
+      }
+      setRows([...out]);
+    }
+    setBusy(false);
+  }, [tradeTf]);
+
+  const runLadder = useCallback(async () => {
+    setLadder("loading");
+    const out = [];
+    for (const tf of LADDER_TFS) {
+      try {
+        const { candles } = await fetchLive({ providerKey: "binance", key: "", symbol: "XAU/USD", tf, bars: 300 });
+        const sc = indicatorScore(candles);
+        out.push({ tf, score: sc ? sc.score : null, label: sc ? sc.label : "—", tone: sc ? sc.tone : "flat", rsi: sc ? sc.rsi : null });
+      } catch (e) { out.push({ tf, score: null, label: "Unavailable", tone: "flat", rsi: null }); }
+      setLadder([...out]);
+    }
+  }, []);
+
+  const ranked = rows ? [...rows].sort((x, y) => Math.abs(y.score ?? 0) - Math.abs(x.score ?? 0)) : null;
+
+  return (
+    <div className="grid">
+      <Card title={`Indicator score · ${pairLabel} · ${tradeTf}`}>
+        {here ? (
+          <>
+            <ScoreGauge score={here.score} label={here.label} tone={here.tone} />
+            <div className="hr" />
+            <div className="lbl">Why</div>
+            <table className="tbl mt">
+              <tbody>
+                {here.reasons.map((r, i) => (
+                  <tr key={i}>
+                    <td>{r.text}</td>
+                    <td style={{ textAlign: "right", color: r.pts > 0 ? T.bull : r.pts < 0 ? T.bear : T.dim, fontWeight: 600 }}>
+                      {r.pts > 0 ? `+${r.pts}` : r.pts}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {here.levels && (
+              <>
+                <div className="hr" />
+                <div className="grid g4">
+                  <Stat label="Price" value={here.levels.price.toFixed(digits)} />
+                  <Stat label="Stop (1.5 ATR)" value={here.levels.stop.toFixed(digits)} tone="bear" />
+                  <Stat label="Target 1 (1R)" value={here.levels.t1.toFixed(digits)} tone="bull" />
+                  <Stat label="Target 2 (2R)" value={here.levels.t2.toFixed(digits)} tone="bull" />
+                </div>
+              </>
+            )}
+            <p className="note mt">
+              This is a fixed rule set — EMA 20/50/200, MACD, RSI 14, Bollinger 20/2, ATR 14 — scored
+              out of what those rules can say, not out of some notion of certainty. It is a different
+              and shallower read than the structure ledger on the Trade desk, and it exists mainly so
+              one market can be ranked against another below. A score is not a tested edge; the
+              Strategy check is the page that answers that.
+            </p>
+          </>
+        ) : <p className="note">Not enough candles loaded to score this instrument.</p>}
+      </Card>
+
+      <div className="grid g2">
+        <Card title="Scanner" right={<button className="btn primary" onClick={scan} disabled={busy}>{busy ? "Scanning…" : rows ? "Re-scan" : "Scan markets"}</button>}>
+          <p className="note">
+            Six markets on the {tradeTf} timeframe, scored by the same rules and ranked by conviction
+            rather than direction. Served by Binance without a key.
+          </p>
+          {ranked && (
+            <table className="tbl mt">
+              <thead><tr><th>Market</th><th style={{ textAlign: "right" }}>Price</th><th>Signal</th><th style={{ textAlign: "right" }}>Score</th></tr></thead>
+              <tbody>
+                {ranked.map((r) => (
+                  <tr key={r.label}>
+                    <td>{r.label}</td>
+                    <td className="mono" style={{ textAlign: "right" }}>{r.price == null ? "—" : r.price.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                    <td><Pill tone={r.tone}>{r.signal}</Pill></td>
+                    <td className="mono" style={{ textAlign: "right", color: toneColor(r.tone), fontWeight: 600 }}>
+                      {r.score == null ? "—" : r.score > 0 ? `+${r.score}` : r.score}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {busy && <p className="note mt">Fetching one market at a time so the rate limit is never the reason a row is blank.</p>}
+        </Card>
+
+        <Card title="Gold across timeframes" right={<button className="btn" onClick={runLadder} disabled={ladder === "loading"}>{ladder === "loading" ? "Reading…" : "Read ladder"}</button>}>
+          <p className="note">
+            The same score on four timeframes. Agreement across them is worth more than a strong
+            reading on any one; disagreement is the normal state and is not a signal.
+          </p>
+          {Array.isArray(ladder) && (
+            <table className="tbl mt">
+              <thead><tr><th>TF</th><th>Signal</th><th style={{ textAlign: "right" }}>Score</th><th style={{ textAlign: "right" }}>RSI</th></tr></thead>
+              <tbody>
+                {ladder.map((r) => (
+                  <tr key={r.tf}>
+                    <td className="mono">{r.tf}</td>
+                    <td><Pill tone={r.tone}>{r.label}</Pill></td>
+                    <td className="mono" style={{ textAlign: "right", color: toneColor(r.tone), fontWeight: 600 }}>{r.score == null ? "—" : r.score > 0 ? `+${r.score}` : r.score}</td>
+                    <td className="mono" style={{ textAlign: "right" }}>{r.rsi == null ? "—" : r.rsi.toFixed(0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Card>
+      </div>
     </div>
   );
 }
